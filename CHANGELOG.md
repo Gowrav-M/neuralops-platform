@@ -6,6 +6,8 @@ All notable project changes are documented here. This project uses [Semantic Ver
 
 ### Added
 
+- MCP and OpenAI Agents tool guards now identify ambiguous lease consumption and interrupted tool execution with a structured recovery receipt for operator reconciliation.
+
 - Workspace-scoped approval preview privacy policy, defaulting to metadata-only; Owner/Admin can enable bounded redacted previews, and switching back clears stored preview content.
 - JavaScript MCP and Python OpenAI Agents SDK adapters that authorize and consume action-bound leases before invoking wrapped tool handlers.
 - Side-effect-free MCP demo, SDK compatibility notes, integration guide, and approval preview rendering in Agent Command Center.

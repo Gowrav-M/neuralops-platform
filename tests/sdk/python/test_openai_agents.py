@@ -6,6 +6,7 @@ import hashlib
 import json
 import sys
 import threading
+import traceback
 from pathlib import Path
 from types import ModuleType
 from typing import Any
@@ -19,6 +20,8 @@ sys.path.insert(0, str(ROOT / "sdk" / "python"))
 from neuralops import (  # noqa: E402
     NeuralOpsAuthorizationError,
     NeuralOpsClient,
+    ToolOutcomeUnknownCancelledError,
+    ToolOutcomeUnknownError,
     guard_openai_tool,
 )
 
@@ -50,6 +53,7 @@ class FakeClient:
 
 def install_function_tool_stub(monkeypatch: pytest.MonkeyPatch) -> None:
     agents = ModuleType("agents")
+    agents_tool = ModuleType("agents.tool")
     tool_context = ModuleType("agents.tool_context")
 
     class ToolContext:
@@ -69,7 +73,11 @@ def install_function_tool_stub(monkeypatch: pytest.MonkeyPatch) -> None:
         return lambda wrapped: wrapped
 
     agents.function_tool = function_tool  # type: ignore[attr-defined]
+    agents_tool.default_tool_error_function = (  # type: ignore[attr-defined]
+        lambda _context, _error: "An error occurred while running the tool. Please try again."
+    )
     monkeypatch.setitem(sys.modules, "agents", agents)
+    monkeypatch.setitem(sys.modules, "agents.tool", agents_tool)
     monkeypatch.setitem(sys.modules, "agents.tool_context", tool_context)
 
 
@@ -175,6 +183,155 @@ def test_openai_tool_fails_closed_if_lease_consumption_is_rejected(monkeypatch) 
 
     assert executed is False
     assert [event[0] for event in client.events] == ["preview_policy", "authorize", "consume"]
+
+
+@pytest.mark.parametrize(("code", "status"), [("backend_unavailable", 503), ("request_rejected", 500)])
+def test_openai_tool_reports_unknown_outcome_when_consumption_delivery_is_ambiguous(monkeypatch, code, status) -> None:  # noqa: ANN001
+    install_function_tool_stub(monkeypatch)
+    client = FakeClient()
+    executed = False
+
+    def unavailable_consume(**metadata: Any) -> dict[str, Any]:
+        client.events.append(("consume", metadata))
+        raise NeuralOpsAuthorizationError(
+            "backend leaked token secret-value",
+            code=code,
+            status=status,
+        )
+
+    client.consume_lease = unavailable_consume  # type: ignore[method-assign]
+
+    def destructive_action(secret: str) -> str:
+        nonlocal executed
+        executed = True
+        return secret
+
+    tool = guard_openai_tool(
+        client,
+        destructive_action,
+        identity_id="agent_1",
+        action="destructive",
+        tool_category="destructive",
+        provider="openai",
+    )
+
+    private_argument = "raw-private-argument"
+    with pytest.raises(ToolOutcomeUnknownError) as raised:
+        asyncio.run(tool(secret=private_argument))
+
+    assert raised.value.code == "action_outcome_unknown"
+    assert raised.value.recovery == {
+        "phase": "lease_consumption",
+        "leaseId": "lease_once",
+        "operation": "destructive_action",
+        "idempotencyKey": next(
+            metadata["idempotency_key"] for event, metadata in client.events if event == "authorize"
+        ),
+    }
+    serialized = json.dumps(raised.value.__dict__)
+    assert "raw-private-argument" not in str(raised.value)
+    assert "raw-private-argument" not in serialized
+    assert "raw-private-argument" not in "".join(traceback.format_exception(raised.value))
+    assert "secret-value" not in str(raised.value)
+    assert "secret-value" not in serialized
+    assert "secret-value" not in "".join(traceback.format_exception(raised.value))
+    assert "reconcile" in str(raised.value)
+    assert executed is False
+
+
+def test_openai_tool_reports_unknown_outcome_after_consumed_handler_failure(monkeypatch) -> None:  # noqa: ANN001
+    install_function_tool_stub(monkeypatch)
+    client = FakeClient()
+
+    async def failing_action(secret: str) -> str:
+        raise RuntimeError(f"handler leaked {secret}")
+
+    tool = guard_openai_tool(
+        client,
+        failing_action,
+        identity_id="agent_1",
+        action="write",
+        tool_category="write",
+        provider="openai",
+    )
+
+    private_argument = "handler-private-value"
+    with pytest.raises(ToolOutcomeUnknownError) as raised:
+        asyncio.run(tool(secret=private_argument))
+
+    assert raised.value.recovery["phase"] == "tool_execution"
+    assert raised.value.recovery["leaseId"] == "lease_once"
+    assert raised.value.recovery["operation"] == "failing_action"
+    assert "handler-private-value" not in str(raised.value)
+    assert "handler-private-value" not in json.dumps(raised.value.__dict__)
+    assert "handler-private-value" not in "".join(traceback.format_exception(raised.value))
+
+
+def test_openai_tool_turns_cancellation_after_consumption_into_recovery_receipt(monkeypatch) -> None:  # noqa: ANN001
+    install_function_tool_stub(monkeypatch)
+    client = FakeClient()
+
+    async def cancelled_action() -> None:
+        raise asyncio.CancelledError("private cancellation detail")
+
+    tool = guard_openai_tool(
+        client,
+        cancelled_action,
+        identity_id="agent_1",
+        action="write",
+        tool_category="write",
+        provider="openai",
+    )
+
+    async def invoke() -> None:
+        await tool()
+
+    async def run_cancelled() -> tuple[asyncio.Task[None], ToolOutcomeUnknownCancelledError]:
+        task = asyncio.create_task(invoke())
+        with pytest.raises(ToolOutcomeUnknownCancelledError) as raised:
+            await task
+        return task, raised.value
+
+    task, error = asyncio.run(run_cancelled())
+    assert task.cancelled()
+    assert error.recovery["phase"] == "tool_execution"
+    assert error.code == "action_outcome_unknown"
+    assert "private cancellation detail" not in str(error)
+    assert "private cancellation detail" not in json.dumps(error.__dict__)
+    assert "private cancellation detail" not in "".join(traceback.format_exception(error))
+
+
+def test_openai_tool_turns_consume_cancellation_into_recovery_receipt(monkeypatch) -> None:  # noqa: ANN001
+    install_function_tool_stub(monkeypatch)
+    client = FakeClient()
+
+    def cancelled_consume(**metadata: Any) -> dict[str, Any]:
+        client.events.append(("consume", metadata))
+        raise asyncio.CancelledError("private transport cancellation")
+
+    client.consume_lease = cancelled_consume  # type: ignore[method-assign]
+    tool = guard_openai_tool(
+        client,
+        lambda: "must not execute",
+        identity_id="agent_1",
+        action="write",
+        tool_category="write",
+        provider="openai",
+    )
+
+    async def run_cancelled() -> tuple[asyncio.Task[str], ToolOutcomeUnknownCancelledError]:
+        task = asyncio.create_task(tool())
+        with pytest.raises(ToolOutcomeUnknownCancelledError) as raised:
+            await task
+        return task, raised.value
+
+    task, error = asyncio.run(run_cancelled())
+    assert task.cancelled()
+    assert error.recovery["phase"] == "lease_consumption"
+    assert error.code == "action_outcome_unknown"
+    assert "private transport cancellation" not in str(error)
+    assert "private transport cancellation" not in json.dumps(error.__dict__)
+    assert "private transport cancellation" not in "".join(traceback.format_exception(error))
 
 
 def test_openai_tool_stops_after_identity_revocation(monkeypatch) -> None:  # noqa: ANN001
@@ -573,6 +730,54 @@ def test_installed_openai_agents_sdk_receives_hidden_tool_context_schema() -> No
 
     assert result == "payments"
     assert [event for event, _metadata in client.events] == ["authorize", "consume"]
+
+
+def test_installed_openai_agents_sdk_propagates_unknown_outcome_receipt_and_keeps_other_failures_handled() -> None:
+    pytest.importorskip("agents")
+    from agents.tool_context import ToolContext
+
+    client = FakeClient()
+
+    def unavailable_consume(**_metadata: Any) -> dict[str, Any]:
+        raise NeuralOpsAuthorizationError(
+            "private backend failure",
+            code="backend_unavailable",
+            status=503,
+        )
+
+    client.consume_lease = unavailable_consume  # type: ignore[method-assign]
+
+    def guarded_failure(secret: str) -> str:
+        return secret
+
+    tool = guard_openai_tool(
+        client,
+        guarded_failure,
+        identity_id="agent_1",
+        action="write",
+        tool_category="write",
+        provider="openai",
+    )
+    arguments = {"secret": "private-tool-argument"}
+    context = ToolContext(
+        context=None,
+        tool_name=tool.name,
+        tool_call_id="openai-tool-call-unknown",
+        tool_arguments=json.dumps(arguments),
+    )
+
+    with pytest.raises(ToolOutcomeUnknownError) as raised:
+        asyncio.run(tool.on_invoke_tool(context, json.dumps(arguments)))
+
+    assert raised.value.code == "action_outcome_unknown"
+    assert raised.value.recovery["phase"] == "lease_consumption"
+    formatted = "".join(traceback.format_exception(raised.value))
+    assert "private backend failure" not in formatted
+    assert "private-tool-argument" not in str(raised.value)
+
+    # Invalid invocation input still uses the framework default error response.
+    result = asyncio.run(tool.on_invoke_tool(context, "{"))
+    assert result == "An error occurred while running the tool. Please try again."
 
 
 def test_openai_tool_requires_optional_agents_extra(monkeypatch) -> None:  # noqa: ANN001

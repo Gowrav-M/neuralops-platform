@@ -80,21 +80,47 @@ export function guardMcpTool(neuralops, configuration, handler) {
       }
 
       const lease = await neuralops.authorizeAction(metadata);
-      await neuralops.consumeLease({
-        ...metadata,
-        approvalPreview: undefined,
-        leaseId: lease.id,
-      });
-      const result = await handler(args, ...handlerContext);
+      try {
+        await neuralops.consumeLease({
+          ...metadata,
+          approvalPreview: undefined,
+          leaseId: lease.id,
+        });
+      } catch (error) {
+        const serverFailure = error?.status >= 500 && error.status < 600;
+        if (error?.code !== 'backend_unavailable' && !serverFailure) throw error;
+        throw actionOutcomeUnknown('lease_consumption', lease.id, metadata);
+      }
+      let result;
+      try {
+        result = await handler(args, ...handlerContext);
+      } catch {
+        throw actionOutcomeUnknown('tool_execution', lease.id, metadata);
+      }
       if (!configuredIdempotencyKey) pendingIdempotencyKeys.delete(fingerprint);
       return result;
     } catch (error) {
-      if (!configuredIdempotencyKey && error?.code !== 'approval_required' && error?.code !== 'backend_unavailable') {
+      if (!configuredIdempotencyKey && !['approval_required', 'backend_unavailable', 'action_outcome_unknown'].includes(error?.code)) {
         pendingIdempotencyKeys.delete(fingerprint);
       }
       throw error;
     }
   };
+}
+
+function actionOutcomeUnknown(phase, leaseId, metadata) {
+  return new NeuralOpsAuthorizationError(
+    'Action outcome is unknown; reconcile the lease and operation state before retry.',
+    {
+      code: 'action_outcome_unknown',
+      recovery: {
+        phase,
+        leaseId,
+        operation: metadata.operation,
+        idempotencyKey: metadata.idempotencyKey,
+      },
+    },
+  );
 }
 
 function normalizeConfiguration(configuration = {}) {

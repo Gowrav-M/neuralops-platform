@@ -183,6 +183,36 @@ test('JavaScript SDK canonical contract works against a real FastAPI service', {
   assert.match(protectedActionKey, /^nop_mcp_[a-f0-9]{64}$/);
   assert.notEqual(protectedActionKey, 'mcp-demo-single-use-action');
 
+  // Lose a successful consumption response after the real backend has committed.
+  // The wrapped handler must never run, even though the lease is now spent.
+  let confirmedConsumption;
+  const lostResponseClient = new NeuralOps({
+    agentCredential: registration.credential, baseUrl,
+    fetchImpl: async (url, options) => {
+      const response = await fetch(url, options);
+      if (response.ok && url.endsWith('/leases/consume')) {
+        confirmedConsumption = await response.json();
+        throw new TypeError('Simulated lost response');
+      }
+      return response;
+    },
+  });
+  let handlerCalls = 0;
+  const guardedRead = guardMcpTool(lostResponseClient, {
+    identityId, toolName: 'read_summary', action: AGENT_ACTIONS.METADATA_READ,
+    toolCategory: AGENT_TOOL_CATEGORIES.METADATA, provider: 'gateway', environment: 'staging',
+    idempotencyKey: () => 'integration-read-operation',
+  }, () => { handlerCalls += 1; });
+  await assert.rejects(guardedRead({}), (error) => {
+    assert.equal(error.code, 'action_outcome_unknown');
+    assert.equal(error.recovery.phase, 'lease_consumption');
+    assert.equal(error.recovery.leaseId, confirmedConsumption.id);
+    assert.equal(error.recovery.idempotencyKey, confirmedConsumption.idempotencyKey);
+    return true;
+  });
+  assert.equal(confirmedConsumption.status, 'consumed');
+  assert.equal(handlerCalls, 0);
+
   const revoked = await fetch(`${baseUrl}/api/agent-control/identities/${identityId}/revoke`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
