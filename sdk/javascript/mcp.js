@@ -26,9 +26,9 @@ export function guardMcpTool(neuralops, configuration, handler) {
   }
   if (typeof handler !== 'function') throw new Error('guardMcpTool requires a tool handler');
   const settings = normalizeConfiguration(configuration);
-  const pendingIdempotencyKeys = new Map();
+  const pendingActions = new Map();
 
-  return async function neuralOpsGuardedMcpTool(args, ...handlerContext) {
+  async function neuralOpsGuardedMcpTool(args, ...handlerContext) {
     const contextHash = hashCanonical({
       identityId: settings.identityId,
       toolName: settings.toolName,
@@ -41,10 +41,22 @@ export function guardMcpTool(neuralops, configuration, handler) {
     if (configuredIdempotencyKey !== undefined && (typeof configuredIdempotencyKey !== 'string' || configuredIdempotencyKey.trim().length === 0)) {
       throw new Error('idempotencyKey must return a non-empty string');
     }
-    const idempotencyKey = configuredIdempotencyKey !== undefined
-      ? `nop_mcp_${createHash('sha256').update(configuredIdempotencyKey).digest('hex')}`
-      : pendingIdempotencyKeys.get(fingerprint) || `nop_action_${randomUUID()}`;
-    if (!configuredIdempotencyKey) pendingIdempotencyKeys.set(fingerprint, idempotencyKey);
+    let pending;
+    let idempotencyKey;
+    if (configuredIdempotencyKey !== undefined) {
+      idempotencyKey = `nop_mcp_${createHash('sha256').update(configuredIdempotencyKey).digest('hex')}`;
+    } else {
+      pending = pendingActions.get(fingerprint) ?? { key: `nop_action_${randomUUID()}` };
+      if (pending.recovery) {
+        throw actionOutcomeUnknown(pending.recovery.phase, pending.recovery.leaseId, pending.recovery);
+      }
+      if (pending.inFlight) {
+        throw new NeuralOpsAuthorizationError('A matching operation is already in progress.', { code: 'action_in_progress' });
+      }
+      pending.inFlight = true;
+      pendingActions.set(fingerprint, pending);
+      idempotencyKey = pending.key;
+    }
     const metadata = {
       identityId: settings.identityId,
       action: settings.action,
@@ -80,21 +92,66 @@ export function guardMcpTool(neuralops, configuration, handler) {
       }
 
       const lease = await neuralops.authorizeAction(metadata);
-      await neuralops.consumeLease({
-        ...metadata,
-        approvalPreview: undefined,
-        leaseId: lease.id,
-      });
-      const result = await handler(args, ...handlerContext);
-      if (!configuredIdempotencyKey) pendingIdempotencyKeys.delete(fingerprint);
+      try {
+        await neuralops.consumeLease({
+          ...metadata,
+          approvalPreview: undefined,
+          leaseId: lease.id,
+        });
+      } catch (error) {
+        const serverFailure = error?.status >= 500 && error.status < 600;
+        if (error?.code !== 'backend_unavailable' && !serverFailure) throw error;
+        throw actionOutcomeUnknown('lease_consumption', lease.id, metadata);
+      }
+      let result;
+      try {
+        result = await handler(args, ...handlerContext);
+      } catch {
+        throw actionOutcomeUnknown('tool_execution', lease.id, metadata);
+      }
+      if (pending) pendingActions.delete(fingerprint);
       return result;
     } catch (error) {
-      if (!configuredIdempotencyKey && error?.code !== 'approval_required' && error?.code !== 'backend_unavailable') {
-        pendingIdempotencyKeys.delete(fingerprint);
+      if (pending) {
+        pending.inFlight = false;
+        if (error?.code === 'action_outcome_unknown') {
+          pending.recovery = { ...error.recovery };
+        } else if (!['approval_required', 'backend_unavailable'].includes(error?.code)) {
+          pendingActions.delete(fingerprint);
+        }
       }
       throw error;
     }
+  }
+
+  // Host-only acknowledgement after independently checking the downstream outcome.
+  neuralOpsGuardedMcpTool.reconcile = (receipt) => {
+    if (!receipt) return false;
+    for (const [fingerprint, { recovery }] of pendingActions) {
+      if (recovery && recovery.idempotencyKey === receipt.idempotencyKey
+        && recovery.leaseId === receipt.leaseId && recovery.phase === receipt.phase
+        && recovery.operation === receipt.operation) {
+        return pendingActions.delete(fingerprint);
+      }
+    }
+    return false;
   };
+  return neuralOpsGuardedMcpTool;
+}
+
+function actionOutcomeUnknown(phase, leaseId, metadata) {
+  return new NeuralOpsAuthorizationError(
+    'Action outcome is unknown; reconcile the lease and operation state before retry.',
+    {
+      code: 'action_outcome_unknown',
+      recovery: {
+        phase,
+        leaseId,
+        operation: metadata.operation,
+        idempotencyKey: metadata.idempotencyKey,
+      },
+    },
+  );
 }
 
 function normalizeConfiguration(configuration = {}) {

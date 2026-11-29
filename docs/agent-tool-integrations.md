@@ -11,7 +11,7 @@ These adapters protect only functions routed through the wrapper. They do not in
 | MCP TypeScript server | `@modelcontextprotocol/server` 2.4.x (Node.js 20+) | Optional peer dependency | `@neuralops/sdk/mcp` `guardMcpTool` |
 | OpenAI Agents SDK for Python | `openai-agents` 0.24.x | Optional `openai-agents` extra | `neuralops.guard_openai_tool` |
 
-The SDK packages are versioned as `0.2.0` in this source tree. They are not yet published to npm or PyPI; install them from a clean clone using the commands below.
+The SDK packages are versioned as `0.3.0` in this source tree. They are not yet published to npm or PyPI; install them from a clean clone using the commands below.
 
 ## Self-host locally
 
@@ -105,6 +105,28 @@ That application-driven example uses whichever model provider and credentials yo
 The Python extra is optional. The base SDK remains usable without installing the OpenAI Agents SDK. See [the Python SDK guide](../sdk/python/README.md) for preview policy and approval retry behavior.
 
 ## Operational boundaries
+
+### Recovering an interrupted call
+
+At the guarded handler boundary, `action_outcome_unknown` means the host should pause that operation. Capture the error's `recovery` object in your operator workflow. Both adapters use the same field names. For example:
+
+```json
+{
+  "phase": "tool_execution",
+  "leaseId": "lease_example",
+  "operation": "publish_report.call",
+  "idempotencyKey": "nop_mcp_<hashed-operation-identifier>"
+}
+```
+
+| Phase | What the adapter knows | Operator action |
+| --- | --- | --- |
+| `lease_consumption` | Consumption was attempted. This invocation did not start the handler. The server may already have consumed the lease. | Use workspace read access to find the lease ID in `GET /api/agent-control/leases`. Check its status and correlate other attempts for this operation before resuming. |
+| `tool_execution` | The server confirmed consumption and control passed to the handler. An error or cancellation interrupted the result. | Inspect the target system's record or receipt for the operation. Treat the lease as spent. A consumed lease alone cannot establish whether the downstream change completed. |
+
+If completion is confirmed, use the downstream result. If the evidence is inconclusive, leave the operation paused. A new action after reconciliation follows the normal authorization and approval policy. The adapters return identifiers to the host; persisting the receipt and pausing orchestration are the host's responsibility. Capture structured errors inside the host boundary if an outer protocol translates exceptions to text. In Python, catch ToolOutcomeUnknownError for interrupted calls. Cancellation carries the same receipt on ToolOutcomeUnknownCancelledError, a subclass of asyncio.CancelledError; record the receipt and re-raise to preserve task cancellation. A synchronous handler already running in a worker thread may continue after cancellation.
+
+For the JavaScript MCP guard with automatically generated keys, keep the function returned by `guardMcpTool`. Calls with the same inputs return the same recovery receipt until the host checks the downstream outcome and calls `guardedTool.reconcile(receipt)`. A matching receipt returns `true` and retires the generated key. A stale or mismatched receipt returns `false`. This acknowledgement performs no tool call. If another action is needed, invoking the guard again requests fresh authorization. Concurrent matching calls using a generated key receive `action_in_progress` while the first call is running. This state lives in the guard instance. For continuity across restarts or processes, persist your operation identifier and receipt and supply an `idempotencyKey` callback. With caller-supplied keys, the host controls rotation after reconciliation.
 
 - High-risk actions require explicit approval. Do not interpret a pending request as permission to run.
 - Authorization leases are single-use and bound to identity, action, tool category, operation, context hash, content hash, provider, environment, and idempotency key.

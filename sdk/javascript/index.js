@@ -273,13 +273,14 @@ export class NeuralOps {
 }
 
 export class NeuralOpsAuthorizationError extends Error {
-  constructor(message, { code = 'authorization_failed', status, approval, idempotencyKey } = {}) {
+  constructor(message, { code = 'authorization_failed', status, approval, idempotencyKey, recovery } = {}) {
     super(message);
     this.name = 'NeuralOpsAuthorizationError';
     this.code = code;
     this.status = status;
     this.approval = approval;
     this.idempotencyKey = idempotencyKey;
+    if (recovery !== undefined) this.recovery = recovery;
   }
 }
 

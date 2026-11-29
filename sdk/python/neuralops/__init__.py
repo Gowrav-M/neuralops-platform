@@ -49,6 +49,52 @@ class NeuralOpsAuthorizationError(NeuralOpsError):
         self.idempotency_key = idempotency_key
 
 
+class ToolOutcomeUnknownError(NeuralOpsError):
+    """Raised when a consumed tool action must be reconciled before retrying."""
+
+    def __init__(
+        self,
+        *,
+        phase: Literal["lease_consumption", "tool_execution"],
+        lease_id: str,
+        operation: str,
+        idempotency_key: str,
+    ) -> None:
+        super().__init__(
+            "NeuralOps cannot confirm the tool action outcome; reconcile it before retrying"
+        )
+        self.code = "action_outcome_unknown"
+        self.recovery = {
+            "phase": phase,
+            "leaseId": lease_id,
+            "operation": operation,
+            "idempotencyKey": idempotency_key,
+        }
+
+
+class ToolOutcomeUnknownCancelledError(asyncio.CancelledError):
+    """Cancellation with a sanitized receipt for an action of unknown outcome."""
+
+    def __init__(
+        self,
+        *,
+        phase: Literal["lease_consumption", "tool_execution"],
+        lease_id: str,
+        operation: str,
+        idempotency_key: str,
+    ) -> None:
+        super().__init__(
+            "NeuralOps cannot confirm the tool action outcome; reconcile it before retrying"
+        )
+        self.code = "action_outcome_unknown"
+        self.recovery = {
+            "phase": phase,
+            "leaseId": lease_id,
+            "operation": operation,
+            "idempotencyKey": idempotency_key,
+        }
+
+
 def guard_openai_tool(
     client: Any,
     function: Callable[..., Any],
@@ -70,6 +116,7 @@ def guard_openai_tool(
     """
     try:
         from agents import function_tool
+        from agents.tool import default_tool_error_function
         from agents.tool_context import ToolContext
     except ImportError as exc:
         raise ImportError(
@@ -208,24 +255,71 @@ def guard_openai_tool(
             "lease_id": lease_id,
             "idempotency_key": lease_idempotency_key,
         }
-        await asyncio.to_thread(client.consume_lease, **lease_binding)
+        try:
+            await asyncio.to_thread(client.consume_lease, **lease_binding)
+        except NeuralOpsAuthorizationError as exc:
+            server_failure = exc.status is not None and 500 <= exc.status < 600
+            if exc.code != "backend_unavailable" and not server_failure:
+                raise
+            raise ToolOutcomeUnknownError(
+                phase="lease_consumption",
+                lease_id=lease_id,
+                operation=lease_binding["operation"],
+                idempotency_key=lease_idempotency_key,
+            ) from None
+        except asyncio.CancelledError:
+            raise ToolOutcomeUnknownCancelledError(
+                phase="lease_consumption",
+                lease_id=lease_id,
+                operation=lease_binding["operation"],
+                idempotency_key=lease_idempotency_key,
+            ) from None
+        except (OSError, TimeoutError):
+            raise ToolOutcomeUnknownError(
+                phase="lease_consumption",
+                lease_id=lease_id,
+                operation=lease_binding["operation"],
+                idempotency_key=lease_idempotency_key,
+            ) from None
 
-        if inspect.iscoroutinefunction(function):
-            return await function(*function_bound.args, **function_bound.kwargs)
-        result = await asyncio.to_thread(function, *function_bound.args, **function_bound.kwargs)
-        if inspect.isawaitable(result):
-            return await result
-        return result
+        try:
+            if inspect.iscoroutinefunction(function):
+                return await function(*function_bound.args, **function_bound.kwargs)
+            result = await asyncio.to_thread(function, *function_bound.args, **function_bound.kwargs)
+            if inspect.isawaitable(result):
+                return await result
+            return result
+        except asyncio.CancelledError:
+            raise ToolOutcomeUnknownCancelledError(
+                phase="tool_execution",
+                lease_id=lease_id,
+                operation=lease_binding["operation"],
+                idempotency_key=lease_idempotency_key,
+            ) from None
+        except Exception:
+            raise ToolOutcomeUnknownError(
+                phase="tool_execution",
+                lease_id=lease_id,
+                operation=lease_binding["operation"],
+                idempotency_key=lease_idempotency_key,
+            ) from None
 
     guarded.__signature__ = tool_signature  # type: ignore[attr-defined]
     guarded.__annotations__ = {
         **getattr(function, "__annotations__", {}),
         **({context_parameter_name: ToolContext} if synthetic_context else {}),
     }
+
+    def preserve_outcome_receipt(tool_context: Any, error: Exception) -> str:
+        if isinstance(error, ToolOutcomeUnknownError):
+            raise error
+        return default_tool_error_function(tool_context, error)
+
     return function_tool(
         guarded,
         name_override=name,
         description_override=inspect.getdoc(function) or "",
+        failure_error_function=preserve_outcome_receipt,
     )
 
 

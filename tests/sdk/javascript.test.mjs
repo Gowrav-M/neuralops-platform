@@ -1182,6 +1182,82 @@ test('MCP adapter sanitizes preview callback errors and does not leak argument c
   assert.equal(handlerCalls, 0);
 });
 
+test('MCP adapter returns a structured recovery signal when lease consumption is ambiguous', async () => {
+  const rawArgs = { command: 'private-command --token raw-token' };
+  let handlerCalls = 0;
+  const handler = guardMcpTool({
+    getApprovalPreviewPolicy: async () => ({ mode: 'metadata_only' }),
+    authorizeAction: async () => ({ id: 'lease_reconcile_1' }),
+    consumeLease: async () => {
+      throw Object.assign(new Error('server failed with raw-token'), { code: 'request_rejected', status: 500 });
+    },
+  }, {
+    identityId: 'agent_demo',
+    toolName: 'run_command',
+    operation: 'shell.execute',
+    action: AGENT_ACTIONS.SHELL,
+    toolCategory: AGENT_TOOL_CATEGORIES.SHELL,
+    provider: 'mcp',
+    environment: 'dev',
+    idempotencyKey: () => 'private-request-token',
+  }, async () => {
+    handlerCalls += 1;
+  });
+
+  await assert.rejects(handler(rawArgs), (error) => {
+    assert.equal(error.code, 'action_outcome_unknown');
+    assert.deepEqual(error.recovery, {
+      phase: 'lease_consumption',
+      leaseId: 'lease_reconcile_1',
+      operation: 'shell.execute',
+      idempotencyKey: error.recovery.idempotencyKey,
+    });
+    assert.match(error.recovery.idempotencyKey, /^nop_mcp_[a-f0-9]{64}$/);
+    assert.match(error.message, /reconcile.*before retry/i);
+    const serialized = JSON.stringify(error);
+    assert.equal(serialized.includes('private-command'), false);
+    assert.equal(serialized.includes('raw-token'), false);
+    assert.equal(serialized.includes('private-request-token'), false);
+    return true;
+  });
+  assert.equal(handlerCalls, 0);
+});
+
+test('MCP adapter replaces handler exceptions with a structured recovery signal', async () => {
+  const handler = guardMcpTool({
+    getApprovalPreviewPolicy: async () => ({ mode: 'metadata_only' }),
+    authorizeAction: async () => ({ id: 'lease_reconcile_2' }),
+    consumeLease: async () => ({ status: 'consumed' }),
+  }, {
+    identityId: 'agent_demo',
+    toolName: 'publish_message',
+    operation: 'message.publish',
+    action: AGENT_ACTIONS.EXTERNAL_POST,
+    toolCategory: AGENT_TOOL_CATEGORIES.EXTERNAL_POST,
+    provider: 'mcp',
+    environment: 'prod',
+  }, async () => {
+    throw new Error('handler leaked secret-payload and raw-token');
+  });
+
+  await assert.rejects(handler({ text: 'secret-payload', token: 'raw-token' }), (error) => {
+    assert.equal(error.code, 'action_outcome_unknown');
+    assert.deepEqual(error.recovery, {
+      phase: 'tool_execution',
+      leaseId: 'lease_reconcile_2',
+      operation: 'message.publish',
+      idempotencyKey: error.recovery.idempotencyKey,
+    });
+    assert.match(error.recovery.idempotencyKey, /^nop_action_/);
+    assert.match(error.message, /reconcile.*before retry/i);
+    const serialized = JSON.stringify(error);
+    assert.equal(serialized.includes('secret-payload'), false);
+    assert.equal(serialized.includes('raw-token'), false);
+    assert.equal(Object.hasOwn(error, 'cause'), false);
+    return true;
+  });
+});
+
 test('JavaScript agent control enforces the elapsed retry deadline when fetch hangs', async () => {
   const client = new NeuralOps({
     agentCredential: 'nop_agent_secret_value',
@@ -1273,4 +1349,49 @@ test('JavaScript malformed successful response exhaustion fails closed without r
     && !String(error).includes('private partial body')
     && !String(error).includes('nop_agent_secret_value')
   ));
+});
+
+test('MCP generated keys pause blind retries and rotate only after matching reconciliation', async () => {
+  const keys = [];
+  let succeed = false;
+  const guard = guardMcpTool({
+    authorizeAction: async ({ idempotencyKey }) => {
+      keys.push(idempotencyKey);
+      return { id: 'lease_' + keys.length };
+    },
+    consumeLease: async () => {},
+  }, {
+    identityId: 'agent_demo', toolName: 'lookup', action: AGENT_ACTIONS.METADATA_READ,
+    toolCategory: AGENT_TOOL_CATEGORIES.METADATA,
+  }, async () => {
+    if (!succeed) throw new Error('interrupted');
+    return 'done';
+  });
+  async function receipt(args) {
+    let result;
+    await assert.rejects(guard(args), (error) => {
+      assert.equal(error.code, 'action_outcome_unknown');
+      result = structuredClone(error.recovery);
+      return true;
+    });
+    return result;
+  }
+  const inFlight = receipt({ item: 1 });
+  await assert.rejects(guard({ item: 1 }), { code: 'action_in_progress' });
+  const first = await inFlight;
+  const second = await receipt({ item: 2 });
+  assert.equal(guard.reconcile({ ...first, leaseId: second.leaseId }), false);
+  assert.deepEqual(await receipt({ item: 1 }), first);
+  assert.equal(keys.length, 2);
+  assert.equal(guard.reconcile(first), true);
+  const next = await receipt({ item: 1 });
+  assert.notEqual(first.idempotencyKey, next.idempotencyKey);
+  assert.equal(guard.reconcile(first), false);
+  assert.deepEqual(await receipt({ item: 2 }), second);
+  assert.deepEqual(await receipt({ item: 1 }), next);
+  assert.equal(keys.length, 3);
+  assert.equal(guard.reconcile(next), true);
+  succeed = true;
+  assert.equal(await guard({ item: 1 }), 'done');
+  assert.notEqual(keys[3], next.idempotencyKey);
 });

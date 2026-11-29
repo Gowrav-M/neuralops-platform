@@ -1,6 +1,6 @@
 {
   "name": "@neuralops/sdk",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "type": "module",
   "description": "Server-side JavaScript client for NeuralOps trace ingestion and policy-gateway model routing.",
   "main": "index.js",
