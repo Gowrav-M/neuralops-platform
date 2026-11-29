@@ -1350,3 +1350,48 @@ test('JavaScript malformed successful response exhaustion fails closed without r
     && !String(error).includes('nop_agent_secret_value')
   ));
 });
+
+test('MCP generated keys pause blind retries and rotate only after matching reconciliation', async () => {
+  const keys = [];
+  let succeed = false;
+  const guard = guardMcpTool({
+    authorizeAction: async ({ idempotencyKey }) => {
+      keys.push(idempotencyKey);
+      return { id: 'lease_' + keys.length };
+    },
+    consumeLease: async () => {},
+  }, {
+    identityId: 'agent_demo', toolName: 'lookup', action: AGENT_ACTIONS.METADATA_READ,
+    toolCategory: AGENT_TOOL_CATEGORIES.METADATA,
+  }, async () => {
+    if (!succeed) throw new Error('interrupted');
+    return 'done';
+  });
+  async function receipt(args) {
+    let result;
+    await assert.rejects(guard(args), (error) => {
+      assert.equal(error.code, 'action_outcome_unknown');
+      result = structuredClone(error.recovery);
+      return true;
+    });
+    return result;
+  }
+  const inFlight = receipt({ item: 1 });
+  await assert.rejects(guard({ item: 1 }), { code: 'action_in_progress' });
+  const first = await inFlight;
+  const second = await receipt({ item: 2 });
+  assert.equal(guard.reconcile({ ...first, leaseId: second.leaseId }), false);
+  assert.deepEqual(await receipt({ item: 1 }), first);
+  assert.equal(keys.length, 2);
+  assert.equal(guard.reconcile(first), true);
+  const next = await receipt({ item: 1 });
+  assert.notEqual(first.idempotencyKey, next.idempotencyKey);
+  assert.equal(guard.reconcile(first), false);
+  assert.deepEqual(await receipt({ item: 2 }), second);
+  assert.deepEqual(await receipt({ item: 1 }), next);
+  assert.equal(keys.length, 3);
+  assert.equal(guard.reconcile(next), true);
+  succeed = true;
+  assert.equal(await guard({ item: 1 }), 'done');
+  assert.notEqual(keys[3], next.idempotencyKey);
+});
