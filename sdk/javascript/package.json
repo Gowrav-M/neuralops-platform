@@ -6,7 +6,8 @@
   "main": "index.js",
   "exports": {
     ".": "./index.js",
-    "./mcp": "./mcp.js"
+    "./mcp": "./mcp.js",
+    "./kubernetes": "./kubernetes.js"
   },
   "bin": {
     "neuralops": "./bin/neuralops.mjs"
@@ -14,6 +15,7 @@
   "files": [
     "index.js",
     "mcp.js",
+    "kubernetes.js",
     "bin/"
   ],
   "license": "Apache-2.0",
