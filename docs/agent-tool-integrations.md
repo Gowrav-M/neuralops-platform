@@ -167,4 +167,4 @@ For a human running an occasional scale command, kubectl scale already offers re
 
 Keep the tool instance alive through approval and reconciliation. Pending keys and unknown-outcome locks are process-local. After a worker restart, inspect outstanding operations before requesting fresh authorization.
 
-Run the isolated acceptance check with `node scripts/test-kubernetes-scale.mjs`. It uses a real Kubernetes API server and etcd in a disposable Linux container, with a simulated NeuralOps lease issuer. It does not start Pods.
+Run the isolated acceptance check with `node scripts/test-kubernetes-scale.mjs`. The launcher needs Docker, curl, and network access to obtain fixture dependencies. The test itself runs offline in a disposable Linux container. It starts NeuralOps with an empty SQLite database, Kubernetes, and etcd. A scripted workspace owner approves each intent through the API. The adapter uses a separate service account restricted to reading and patching the scale of one named Deployment. The check verifies persisted lease records and replica counts, including a stale approval and a same-name replacement. No Pods are scheduled.

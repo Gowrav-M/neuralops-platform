@@ -31,4 +31,42 @@ done
 "${k[@]}" get --raw=/readyz
 "${k[@]}" create namespace pilot
 "${k[@]}" -n pilot create deployment checkout --image=registry.k8s.io/pause:3.10 --replicas=1
-node /suite/tests/fixtures/kubernetes-scale-envtest.mjs "$work/bearer"
+"${k[@]}" -n pilot create serviceaccount scale-agent
+"${k[@]}" apply -f - <<'RBAC'
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata: {name: scale-checkout, namespace: pilot}
+rules:
+  - apiGroups: ["apps"]
+    resources: ["deployments/scale"]
+    resourceNames: ["checkout"]
+    verbs: ["get", "patch"]
+RBAC
+"${k[@]}" -n pilot create rolebinding scale-checkout --role=scale-checkout --serviceaccount=pilot:scale-agent
+"${k[@]}" -n pilot create token scale-agent --duration=10m | tr -d '\n' > scale-token
+
+export NEURALOPS_DB_PATH="$work/neuralops.sqlite3" NEURALOPS_AUTH_REQUIRED=true
+export SUPABASE_JWT_SECRET="$(openssl rand -hex 32)"
+python - <<'PY'
+import os
+from pathlib import Path
+from time import time
+
+import jwt
+
+email = "owner-scale@example.invalid"
+claims = {"sub": email, "email": email, "role": "authenticated", "exp": int(time()) + 600,
+          "app_metadata": {"neuralops_workspace_id": "scale-fixture"}}
+Path("owner-jwt").write_text(jwt.encode(claims, os.environ["SUPABASE_JWT_SECRET"], algorithm="HS256"))
+PY
+python -m uvicorn app.main:app --app-dir /suite/backend --host 127.0.0.1 --port 8000 >neuralops.log 2>&1 &
+neuralops_pid=$!
+unset SUPABASE_JWT_SECRET
+trap 'kill "$neuralops_pid" "$api_pid" "$etcd_pid" 2>/dev/null || true' EXIT
+for _ in $(seq 1 45); do
+  if curl -fsS -o /dev/null http://127.0.0.1:8000/ready 2>/dev/null; then break; fi
+  if ! kill -0 "$neuralops_pid" 2>/dev/null; then tail -20 neuralops.log >&2; exit 1; fi
+  sleep 1
+done
+curl -fsS -o /dev/null http://127.0.0.1:8000/ready
+node /suite/tests/fixtures/kubernetes-scale-envtest.mjs "$work/bearer" "$work/owner-jwt" "$work/scale-token"
