@@ -11,7 +11,7 @@ These adapters protect only functions routed through the wrapper. They do not in
 | MCP TypeScript server | `@modelcontextprotocol/server` 2.4.x (Node.js 20+) | Optional peer dependency | `@neuralops/sdk/mcp` `guardMcpTool` |
 | OpenAI Agents SDK for Python | `openai-agents` 0.24.x | Optional `openai-agents` extra | `neuralops.guard_openai_tool` |
 
-The SDK packages are versioned as `0.3.0` in this source tree. They are not yet published to npm or PyPI; install them from a clean clone using the commands below.
+The JavaScript SDK is version 0.4.0 and the Python SDK is version 0.3.0 in this source tree. They are not yet published to npm or PyPI; install them from a clean clone using the commands below.
 
 ## Self-host locally
 
@@ -133,3 +133,38 @@ For the JavaScript MCP guard with automatically generated keys, keep the functio
 - The lease is consumed before the wrapped function starts. If the function crashes after consumption, reconcile the external side effect before requesting another action; do not blindly replay writes.
 - Revocation blocks future authorization and consumption; it cannot undo an external side effect already started by a function.
 - The SDK may retry idempotent authorization requests using the same key. Lease consumption is not replayed because its response may be ambiguous.
+
+## Bind a scaling approval to a Kubernetes Deployment
+
+Use this adapter when an agent may propose changing the replica count of one named workload. The host configures the HTTPS API endpoint, namespace, Deployment name, expected Deployment UID, and allowed replica range. Obtain the UID independently when enrolling the workload. Give the host credential only get and patch on the named deployments/scale subresource in its namespace. Keep that credential outside the agent runtime and trust the cluster CA through the host's TLS configuration.
+
+Import createDeploymentScaleTool from the source SDK's kubernetes subpath. Construct the tool once in the trusted host. Call prepare with the desired replica count and retain its returned intent. Pass that same intent to apply through the normal NeuralOps approval flow. If an operator must approve each change, configure that requirement in the workspace policy. A change from two to four replicas is distinct from approval for a different target, count or observed version.
+
+Grant the NeuralOps identity access to provider `kubernetes` and permission `write`. For example, in a trusted server process with the source SDK installed locally:
+
+```js
+import { createDeploymentScaleTool } from '@neuralops/sdk/kubernetes';
+
+const scaling = createDeploymentScaleTool(neuralops, {
+  apiServer: 'https://kubernetes.default.svc',
+  namespace: 'staging',
+  deployment: 'api',
+  uid: process.env.ENROLLED_DEPLOYMENT_UID,
+  identityId: process.env.NEURALOPS_AGENT_IDENTITY_ID,
+  environment: 'staging',
+  minReplicas: 1,
+  maxReplicas: 6,
+  getToken: readServiceAccountToken, // Trusted host callback returning the current token
+});
+const intent = await scaling.prepare(4);
+// Retain this exact intent across the approval prompt.
+const result = await scaling.apply(intent);
+```
+
+The Kubernetes API server compares the UID, resource version and observed replica count as part of the write. A rollout, autoscaler or another operator may make an intent stale. Prepare a new intent and use the normal approval flow again. An interrupted write has an unknown outcome. Inspect the workload and its audit records before reconciling the receipt. A matching desired replica count alone does not identify who changed it. Acceptance by the API server says nothing about whether the new Pods became ready.
+
+For a human running an occasional scale command, kubectl scale already offers resource-version and current-replica checks. The extra behavior here is binding those observations and the enrolled object identity to the agent's NeuralOps authorization. Protection applies only to writes routed through this adapter. [Kubernetes scale preconditions](https://kubernetes.io/docs/reference/kubectl/generated/kubectl_scale/)
+
+Keep the tool instance alive through approval and reconciliation. Pending keys and unknown-outcome locks are process-local. After a worker restart, inspect outstanding operations before requesting fresh authorization.
+
+Run the isolated acceptance check with `node scripts/test-kubernetes-scale.mjs`. The launcher needs Docker, curl, and network access to obtain fixture dependencies. The test itself runs offline in a disposable Linux container. It starts NeuralOps with an empty SQLite database, Kubernetes, and etcd. A scripted workspace owner approves each intent through the API. The adapter uses a separate service account restricted to reading and patching the scale of one named Deployment. The check verifies persisted lease records and replica counts, including a stale approval and a same-name replacement. No Pods are scheduled.
