@@ -11,7 +11,7 @@ These adapters protect only functions routed through the wrapper. They do not in
 | MCP TypeScript server | `@modelcontextprotocol/server` 2.4.x (Node.js 20+) | Optional peer dependency | `@neuralops/sdk/mcp` `guardMcpTool` |
 | OpenAI Agents SDK for Python | `openai-agents` 0.24.x | Optional `openai-agents` extra | `neuralops.guard_openai_tool` |
 
-The SDK packages are versioned as `0.3.0` in this source tree. They are not yet published to npm or PyPI; install them from a clean clone using the commands below.
+The JavaScript SDK is version 0.4.0 and the Python SDK is version 0.3.0 in this source tree. They are not yet published to npm or PyPI; install them from a clean clone using the commands below.
 
 ## Self-host locally
 

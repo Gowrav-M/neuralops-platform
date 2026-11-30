@@ -2,6 +2,11 @@
 
 All notable project changes are documented here. This project uses [Semantic Versioning](https://semver.org/) when releases are created.
 
+## 1.2.0 - 2026-11-30
+
+- Added a JavaScript SDK adapter for Kubernetes Deployment scaling. Authorization binds the requested replica count to the enrolled workload UID and observed resource version. Kubernetes rejects stale writes and same-name replacements.
+- Added an offline runtime acceptance check using a real NeuralOps API, scoped service account, Kubernetes API server, and etcd.
+
 ## 1.1.0 - 2026-11-29
 
 ### Added
