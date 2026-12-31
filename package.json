@@ -28,7 +28,7 @@
     "motion": "^12.42.2",
     "react": "^19.2.6",
     "react-dom": "^19.2.6",
-    "react-router-dom": "^7.18.5"
+    "react-router-dom": "^7.18.8"
   },
   "devDependencies": {
     "@axe-core/playwright": "^4.12.1",
