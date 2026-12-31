@@ -77,8 +77,8 @@ test('public CI and release automation keeps protected contexts and supply-chain
   assert.match(dependabot, /package-ecosystem: docker\s+directory: \/backend/);
 
   assert.match(backendImage, /github\.repository == 'Gowrav-M\/neuralops-platform'/);
-  assert.match(backendImage, /docker\/setup-buildx-action@e468171a9de216ec08956ac3ada2f0791b6bd435\s+# v3/);
-  assert.match(backendImage, /docker\/build-push-action@263435318d21b8e681c14492fe198d362a7d2c83\s+# v6/);
+  assert.match(backendImage, /docker\/setup-buildx-action@bb05f3f5519dd87d3ba754cc423b652a5edd6d2c\s+# v4\.2\.0/);
+  assert.match(backendImage, /docker\/build-push-action@53b7df96c91f9c12dcc8a07bcb9ccacbed38856a\s+# v7\.3\.0/);
   assert.match(backendImage, /docker\/login-action@9780b0c442fbb1117ed29e0efdff1e18412f7567\s+# v3/);
   assert.doesNotMatch(backendImage, /\n    paths:/);
   assert.match(backendImage, /Validate version tag before publishing/);
@@ -143,7 +143,7 @@ test('production deployment is owner-only and release publishing is tag-driven a
   assert.match(acceptance, /secrets\.NEURALOPS_QA_WORKSPACE_ID/);
   assert.match(acceptance, /NEURALOPS_DEPLOYED_API_URL/);
   assert.match(acceptance, /NEURALOPS_DEPLOYED_FRONTEND_URL/);
-  assert.match(production, /docker\/setup-buildx-action@e468171a9de216ec08956ac3ada2f0791b6bd435\s+# v3/);
+  assert.match(production, /docker\/setup-buildx-action@bb05f3f5519dd87d3ba754cc423b652a5edd6d2c\s+# v4\.2\.0/);
   assert.match(production, /docker\/login-action@9780b0c442fbb1117ed29e0efdff1e18412f7567\s+# v3/);
   assertThirdPartyActionsAreImmutable(production);
 
@@ -152,7 +152,7 @@ test('production deployment is owner-only and release publishing is tag-driven a
   assert.match(release, /SHA256SUMS/);
   assert.match(release, /aquasecurity\/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25\s+# v0\.36\.0/);
   assert.match(release, /anchore\/sbom-action@e22c389904149dbc22b58101806040fa8d37a610\s+# v0/);
-  assert.match(release, /softprops\/action-gh-release@c12583777ecdfd3be55c69cf75464299dc01057e\s+# v3/);
+  assert.match(release, /softprops\/action-gh-release@3d0d9888cb7fd7b750713d6e236d1fcb99157228\s+# v3/);
   assertBefore(release, 'Fail on high or critical release image vulnerabilities', 'Export backend release image');
   const attestedSubjects = [
     'artifacts/neuralops-frontend.tar.gz',
@@ -163,8 +163,8 @@ test('production deployment is owner-only and release publishing is tag-driven a
   for (const subject of attestedSubjects) {
     assert.match(release, new RegExp(`subject-path: ${subject.replaceAll('.', '\\.')}`));
   }
-  assert.match(release, /docker\/setup-buildx-action@e468171a9de216ec08956ac3ada2f0791b6bd435\s+# v3/);
-  assert.match(release, /docker\/build-push-action@263435318d21b8e681c14492fe198d362a7d2c83\s+# v6/);
+  assert.match(release, /docker\/setup-buildx-action@bb05f3f5519dd87d3ba754cc423b652a5edd6d2c\s+# v4\.2\.0/);
+  assert.match(release, /docker\/build-push-action@53b7df96c91f9c12dcc8a07bcb9ccacbed38856a\s+# v7\.3\.0/);
   assertThirdPartyActionsAreImmutable(release);
   assert.doesNotMatch(release, /deploy-production/i);
   assert.doesNotMatch(release, /pull_request_target:/);
