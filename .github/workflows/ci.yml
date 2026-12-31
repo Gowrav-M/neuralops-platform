@@ -136,3 +136,26 @@ jobs:
         run: |
           npm run test:e2e
           npm run test:e2e:landing
+
+  backend-image-check:
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - name: Build local API image
+        run: docker build -f backend/Dockerfile -t neuralops-api:check .
+      - name: Check runtime imports
+        run: docker run --rm neuralops-api:check python -c "import fastapi, uvicorn, psycopg, jwt"
+      - name: Check image before merge
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+        with:
+          image-ref: neuralops-api:check
+          format: table
+          exit-code: '1'
+          ignore-unfixed: true
+          severity: HIGH,CRITICAL
+          vuln-type: os,library

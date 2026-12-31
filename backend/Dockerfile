@@ -10,7 +10,11 @@ RUN apt-get update \
 WORKDIR /app
 
 COPY backend/requirements.txt /app/backend/requirements.txt
-RUN pip install --no-cache-dir --retries 5 --timeout 60 -r /app/backend/requirements.txt
+# The runtime only needs the installed application dependencies. Leave pip
+# and its vendored build tools out of the running service.
+RUN python -m pip install --no-cache-dir --retries 5 --timeout 60 -r /app/backend/requirements.txt \
+    && python -m pip check \
+    && python -m pip uninstall --yes pip
 
 RUN groupadd --system --gid 10001 neuralops \
     && useradd --system --uid 10001 --gid neuralops --create-home --shell /usr/sbin/nologin neuralops \
